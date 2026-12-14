@@ -1,3 +1,4 @@
+import builtins
 import datetime
 import json
 import os
@@ -6,18 +7,34 @@ import sys
 import traceback
 
 LOG_PATH = os.environ.get("PYTHON_FULL_LOG", "full_activity.log")
-TRACE_LINES = os.environ.get("TRACE_LINES", "0") == "1"
+LOG_INPUT_VALUES = os.environ.get("LOG_INPUT_VALUES", "1") == "1"
 
 log_file = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+_orig_input = builtins.input
 
 
 def write_log(event_type: str, detail: str):
     ts = datetime.datetime.now().isoformat(timespec="milliseconds")
     log_file.write(f"{ts} | {event_type:<12} | {detail}\n")
+    log_file.flush()
+
+
+def logged_input(prompt=""):
+    # Prompt'un terminalde hemen görünmesini sağla
+    if prompt:
+        sys.stdout.write(str(prompt))
+        sys.stdout.flush()
+    write_log("INPUT_WAIT", f"prompt={prompt!r}")
+    # Standart input fonksiyonunu çağırarak kullanıcının yazmasını bekle
+    val = _orig_input("")
+    if LOG_INPUT_VALUES:
+        write_log("INPUT_VAL", f"value={val!r}")
+    else:
+        write_log("INPUT_VAL", f"length={len(val)}")
+    return val
 
 
 def audit_hook(event: str, args: tuple):
-    # Kendi log dosyamıza yazarken sonsuz döngüye girmemek için hafif filtreleme
     if event in ("open", "file") and args and str(args[0]) == os.path.abspath(LOG_PATH):
         return
     try:
@@ -29,24 +46,11 @@ def audit_hook(event: str, args: tuple):
         pass
 
 
-def line_tracer(frame, event, arg):
-    if event != "line":
-        return line_tracer
-    code = frame.f_code
-    filename = code.co_filename
-    # Standart kütüphane ve site-packages gürültüsünü azaltmak istersen buraya filtre koyabilirsin
-    if "site-packages" in filename or filename.startswith("<"):
-        return line_tracer
-    write_log("LINE", f"{filename}:{frame.f_lineno} in {code.co_name}")
-    return line_tracer
-
-
+builtins.input = logged_input
 sys.addaudithook(audit_hook)
-if TRACE_LINES:
-    sys.settrace(line_tracer)
 
 if len(sys.argv) < 2:
-    print("Kullanım: python logger_runner.py <hedef_betik.py> [argümanlar...]")
+    print("Kullanım: python -u logger_runner.py <hedef_betik.py> [argümanlar...]")
     sys.exit(1)
 
 target_script = sys.argv[1]
@@ -65,4 +69,5 @@ except Exception:
     write_log("ERROR", traceback.format_exc())
     raise
 finally:
+    builtins.input = _orig_input
     log_file.close()
