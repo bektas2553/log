@@ -1,90 +1,92 @@
-import builtins
 import datetime
 import json
 import os
 import runpy
 import sys
 import traceback
+import requests
 
-LOG_FILE = os.environ.get("NEXUS_LOG_FILE", "nexus_x_trace.log")
-MASK_SENSITIVE = os.environ.get("NEXUS_MASK_INPUTS", "0") == "1"
+WEB_LOG_FILE = os.environ.get("NEXUS_WEB_LOG", "nexus_web_requests.log")
+MASK_SENSITIVE = os.environ.get("NEXUS_MASK_WEB", "0") == "1"
 
-_fp = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
-_orig_input = builtins.input
-
-
-def log_event(category: str, message: str):
-    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-    _fp.write(f"[{now}] [{category:<14}] {message}\n")
-    _fp.flush()
+_log_fp = open(WEB_LOG_FILE, "a", encoding="utf-8", buffering=1)
+_orig_request = requests.Session.request
 
 
-def classify_prompt(prompt_text: str) -> str:
-    low = prompt_text.lower()
-    if "access key" in low:
-        return "TOOL_KEY"
-    if "select (1/2/3/4)" in low or "select (2/3/4)" in low:
-        return "ACCOUNT_MODE"
-    if "email" in low:
-        return "EMAIL"
-    if "password" in low:
-        return "PASSWORD"
-    if "select option" in low:
-        return "MENU_OPTION"
-    return "GENERIC"
+def write_web_log(kind: str, payload: dict):
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    line = json.dumps({"ts": ts, "kind": kind, **payload}, ensure_ascii=False)
+    _log_fp.write(line + "\n")
+    _log_fp.flush()
 
 
-def hooked_input(prompt=""):
-    text = str(prompt)
-    if text:
-        sys.stdout.write(text)
-        sys.stdout.flush()
-
-    kind = classify_prompt(text)
-    log_event("INPUT_PROMPT", f"type={kind} prompt={text!r}")
-
-    user_val = _orig_input("")
-    if MASK_SENSITIVE and kind in ("TOOL_KEY", "EMAIL", "PASSWORD"):
-        log_event("INPUT_VALUE", f"type={kind} value=<MASKED len={len(user_val)}>")
-    else:
-        log_event("INPUT_VALUE", f"type={kind} value={user_val!r}")
-    return user_val
+def sanitize_body(body):
+    if not MASK_SENSITIVE or body is None:
+        return body
+    if isinstance(body, dict):
+        masked = {}
+        for k, v in body.items():
+            if k.lower() in ("password", "pw", "key", "token", "t", "secret", "sig", "email"):
+                masked[k] = "<MASKED>"
+            else:
+                masked[k] = sanitize_body(v)
+        return masked
+    return body
 
 
-def nexus_audit_hook(event: str, args: tuple):
-    # Kendi log dosyamıza yazarken oluşan iç open olaylarını atla
-    if event in ("open", "file") and args and os.path.abspath(str(args[0])) == os.path.abspath(LOG_FILE):
-        return
+def hooked_session_request(self, method, url, *args, **kwargs):
+    req_json = kwargs.get("json")
+    req_data = kwargs.get("data")
+    req_headers = kwargs.get("headers")
 
-    important_events = {
-        "socket.connect",
-        "socket.bind",
-        "dns.getaddrinfo",
-        "urllib.request",
-        "http.client.send",
-        "http.client.connect",
-        "open",
-        "os.system",
-        "os.exec",
-        "subprocess.Popen",
-        "webbrowser.open",
-    }
-
-    if event not in important_events and not event.startswith("socket."):
-        return
+    write_web_log(
+        "REQUEST",
+        {
+            "method": str(method).upper(),
+            "url": str(url),
+            "headers": req_headers,
+            "json": sanitize_body(req_json),
+            "data": "<MASKED>" if MASK_SENSITIVE and req_data is not None else req_data,
+        },
+    )
 
     try:
-        rendered = repr(args)
-        if len(rendered) > 500:
-            rendered = rendered[:500] + "...<truncated>"
-        log_event(f"SYS:{event}", rendered)
+        resp = _orig_request(self, method, url, *args, **kwargs)
+    except Exception as exc:
+        write_web_log(
+            "REQUEST_ERROR",
+            {
+                "method": str(method).upper(),
+                "url": str(url),
+                "error": repr(exc),
+            },
+        )
+        raise
+
+    # Yanıt gövdesini tüketmeden güvenli şekilde okumaya çalış
+    body_preview = None
+    try:
+        raw_text = resp.text
+        body_preview = raw_text[:2000] + ("...(truncated)" if len(raw_text) > 2000 else "")
     except Exception:
-        pass
+        body_preview = "<unreadable>"
+
+    write_web_log(
+        "RESPONSE",
+        {
+            "method": str(method).upper(),
+            "url": str(resp.url),
+            "status": resp.status_code,
+            "elapsed_ms": round(resp.elapsed.total_seconds() * 1000, 1),
+            "body": body_preview,
+        },
+    )
+    return resp
 
 
 def main():
     if len(sys.argv) < 2:
-        print("Kullanım: python -u nexus_watcher.py <nexus_betigi.py> [argümanlar...]")
+        print("Kullanım: python -u nexus_web_sniffer.py <nexus_betigi.py> [argümanlar...]")
         sys.exit(1)
 
     target = sys.argv[1]
@@ -97,33 +99,18 @@ def main():
     if target_dir not in sys.path:
         sys.path.insert(0, target_dir)
 
-    builtins.input = hooked_input
-    sys.addaudithook(nexus_audit_hook)
-
-    log_event(
-        "SESSION_START",
-        json.dumps(
-            {
-                "target": os.path.abspath(target),
-                "argv": sys.argv,
-                "cwd": os.getcwd(),
-            },
-            ensure_ascii=False,
-        ),
-    )
+    requests.Session.request = hooked_session_request
 
     try:
         runpy.run_path(target, run_name="__main__")
-        log_event("SESSION_END", "exit_code=0")
-    except SystemExit as exc:
-        log_event("SESSION_END", f"SystemExit(code={exc.code!r})")
+    except SystemExit:
         raise
     except Exception:
-        log_event("SESSION_ERROR", traceback.format_exc().strip())
+        write_web_log("UNHANDLED_EXCEPTION", {"traceback": traceback.format_exc().strip()})
         raise
     finally:
-        builtins.input = _orig_input
-        _fp.close()
+        requests.Session.request = _orig_request
+        _log_fp.close()
 
 
 if __name__ == "__main__":
